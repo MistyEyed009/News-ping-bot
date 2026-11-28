@@ -308,6 +308,39 @@ function resolveCurrencySelection(previousCurrencies, selectedValues) {
   return ['ALL'];
 }
 
+function getMissingChannelPermissions(interaction, filter) {
+  const me = interaction.guild?.members?.me;
+  const channel = interaction.channel;
+  if (!me || !channel || !channel.permissionsFor) return [];
+
+  const perms = channel.permissionsFor(me);
+  if (!perms) return [];
+
+  const missing = [];
+  if (!perms.has(PermissionFlagsBits.ViewChannel)) missing.push('View Channel');
+  const sendFlag = channel.isThread?.()
+    ? PermissionFlagsBits.SendMessagesInThreads
+    : PermissionFlagsBits.SendMessages;
+  if (!perms.has(sendFlag)) {
+    missing.push(channel.isThread?.() ? 'Send Messages in Threads' : 'Send Messages');
+  }
+  if (!perms.has(PermissionFlagsBits.EmbedLinks)) missing.push('Embed Links');
+  if (
+    (filter?.mentionType === 'here' || filter?.mentionType === 'everyone') &&
+    !perms.has(PermissionFlagsBits.MentionEveryone)
+  ) {
+    missing.push('Mention Everyone');
+  }
+  return missing;
+}
+
+function formatPermissionWarning(missing, channelId) {
+  const list = missing.length
+    ? missing.map((p) => `**${p}**`).join(', ')
+    : '**View Channel**, **Send Messages**, **Embed Links**';
+  return `⚠️ I don't have permission to post in <#${channelId}>. Grant me ${list} in that channel's permissions (or my bot role).`;
+}
+
 function createSampleTestPayloads(filter, mode = 'both') {
   const sampleTime = Math.floor(Date.now() / 1000) + 15 * 60;
   const sampleEvents = [
@@ -357,6 +390,24 @@ function createSampleTestPayloads(filter, mode = 'both') {
   }
 
   return payloads;
+}
+
+async function trySendTestPayloads(interaction, filter, mode) {
+  const missing = getMissingChannelPermissions(interaction, filter);
+  if (missing.length) {
+    return { ok: false, warning: formatPermissionWarning(missing, interaction.channelId) };
+  }
+  try {
+    for (const payload of createSampleTestPayloads(filter, mode)) {
+      await interaction.channel.send(payload);
+    }
+    return { ok: true, warning: null };
+  } catch (err) {
+    if (err?.code === 50013 || err?.code === 50001) {
+      return { ok: false, warning: formatPermissionWarning([], interaction.channelId) };
+    }
+    throw err;
+  }
 }
 
 export const data = new SlashCommandBuilder()
@@ -617,14 +668,14 @@ export async function execute(interaction, { db }) {
   if (sub === 'test') {
     const filter = getOrCreateChannelFilter(db, channelId, guildId);
     const mode = interaction.options.getString('type') ?? 'both';
-    for (const payload of createSampleTestPayloads(filter, mode)) {
-      await interaction.channel.send(payload);
-    }
+    const result = await trySendTestPayloads(interaction, filter, mode);
+
     await interaction.reply({
-      content:
-        mode === 'both'
+      content: result.ok
+        ? mode === 'both'
           ? '✅ Sent test Pre-Event and News Drop (T-0) alerts to this channel.'
-          : '✅ Sent a test news alert to this channel.',
+          : '✅ Sent a test news alert to this channel.'
+        : result.warning,
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -656,20 +707,24 @@ export async function handleComponent(interaction, { db }) {
     const saved = db.upsertChannelFilter(draft);
     setupDrafts.delete(draftKey);
 
+    let statusMessage = null;
     if (action === 'save_test') {
       const hasPre = (saved.leadMinutes ?? []).some((m) => m > 0);
       const hasDrop = (saved.leadMinutes ?? []).includes(0);
       const mode = hasPre && hasDrop ? 'both' : hasDrop ? 'drop' : 'pre';
-      for (const payload of createSampleTestPayloads(saved, mode)) {
-        await interaction.channel.send(payload);
+      const result = await trySendTestPayloads(interaction, saved, mode);
+      statusMessage = result.ok
+        ? '✅ Alert settings confirmed, saved, and test alert posted to this channel.'
+        : `✅ Settings saved, but test send failed: ${result.warning}`;
+    } else {
+      const missing = getMissingChannelPermissions(interaction, saved);
+      if (missing.length) {
+        statusMessage = `✅ Settings saved. ${formatPermissionWarning(missing, channelId)}`;
       }
     }
 
     await interaction.update({
-      content:
-        action === 'save_test'
-          ? '✅ Alert settings confirmed, saved, and test alert posted to this channel.'
-          : null,
+      content: statusMessage,
       embeds: [formatFilterSummary(saved, { savedBanner: true })],
       components: [],
     });
